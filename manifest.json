@@ -1,0 +1,10 @@
+{
+  "id": "mesh-scope",
+  "name": "Mesh Scope — STL/OBJ Viewer",
+  "version": "1.0.0",
+  "minAppVersion": "1.0.0",
+  "description": "View STL and OBJ 3D mesh files directly inside Obsidian, with orbit/pan/zoom, wireframe, grid, and mesh stats. Opens automatically when you click an .stl or .obj file in your vault.",
+  "author": "Custom",
+  "authorUrl": "",
+  "isDesktopOnly": false
+}
