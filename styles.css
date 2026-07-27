@@ -60,6 +60,7 @@
   text-align: center;
   padding: 20px;
   pointer-events: none;
+  white-space: pre-line;
   background: rgba(11, 13, 16, 0.6);
 }
 

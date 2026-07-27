@@ -1,8 +1,22 @@
 'use strict';
 
-const { Plugin, FileView } = require('obsidian');
+const { Plugin, FileView, PluginSettingTab, Setting, Notice } = require('obsidian');
 
 const VIEW_TYPE = 'mesh-scope-view';
+
+const DEFAULT_SETTINGS = {
+  autoCreateNote: true,
+  notesFolder: '', // blank = same folder as the mesh file
+  maxScanFileSizeMB: 200, // files larger than this get a stub note during a vault scan, not a full parse
+  maxTriangleCount: 5000000 // hard cap enforced *during* parsing, before the big final allocation happens
+};
+
+/* Thrown when a mesh's triangle count crosses maxTriangleCount partway
+   through parsing. Parsing stops immediately — we deliberately never reach
+   the point of allocating the final typed arrays for an oversized mesh,
+   since a genuine out-of-memory crash can't be caught by try/catch. This
+   error can. */
+class MeshTooComplexError extends Error {}
 
 /* ================= vec3 / mat4 helpers ================= */
 
@@ -81,7 +95,8 @@ function computeFlatNormals(positions) {
   return normals;
 }
 
-function parseSTL(buffer) {
+function parseSTL(buffer, opts) {
+  opts = opts || {};
   function isBinary(buf) {
     if (buf.byteLength < 84) return false;
     const reader = new DataView(buf);
@@ -97,6 +112,9 @@ function parseSTL(buffer) {
   if (isBinary(buffer)) {
     const reader = new DataView(buffer);
     const faces = reader.getUint32(80, true);
+    if (opts.maxTriangles && faces > opts.maxTriangles) {
+      throw new MeshTooComplexError('STL declares ' + faces.toLocaleString() + ' triangles, over the ' + opts.maxTriangles.toLocaleString() + ' limit.');
+    }
     positions = new Float32Array(faces * 9);
     let offset = 84;
     for (let f = 0; f < faces; f++) {
@@ -115,21 +133,39 @@ function parseSTL(buffer) {
     const list = [];
     const re = /vertex\s+([\-+0-9.eE]+)\s+([\-+0-9.eE]+)\s+([\-+0-9.eE]+)/g;
     let m;
-    while ((m = re.exec(text)) !== null) list.push(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
+    let vertCount = 0;
+    while ((m = re.exec(text)) !== null) {
+      list.push(parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]));
+      vertCount++;
+      if (opts.maxTriangles && (vertCount % 3 === 0) && (vertCount / 3) > opts.maxTriangles) {
+        throw new MeshTooComplexError('ASCII STL exceeds the ' + opts.maxTriangles.toLocaleString() + ' triangle limit.');
+      }
+    }
     if (list.length === 0) throw new Error('No vertex data found.');
     positions = new Float32Array(list);
   }
 
   centerInPlace(positions);
-  return { positions: positions, normals: computeFlatNormals(positions) };
+  return { positions: positions, normals: opts.skipNormals ? null : computeFlatNormals(positions) };
 }
 
-function parseOBJ(text) {
+function parseOBJ(text, opts) {
+  opts = opts || {};
   const vertices = [];
   const normalsIn = [];
   const positionsOut = [];
   const normalsOut = [];
-  const lines = text.split('\n');
+  let triangleCount = 0;
+  const maxTri = opts.maxTriangles || 0;
+  // A legitimate closed mesh has roughly as many vertices as faces (Euler's
+  // formula), never wildly more — this bound is deliberately generous, just
+  // enough to catch a genuinely pathological/corrupt file, not a normal
+  // dense one. It matters independently of the face-triangle cap below,
+  // since a file could in principle have huge vertex data with few faces.
+  const maxVertLines = maxTri ? maxTri * 4 : 0;
+  // No legitimate OBJ face has anywhere near this many corners — a face
+  // line this long almost certainly means corrupt or non-mesh data.
+  const MAX_FACE_VERTS = 5000;
 
   function pushVert(vi, ni) {
     const vidx = (vi - 1) * 3;
@@ -140,16 +176,35 @@ function parseOBJ(text) {
     }
   }
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+  // Walk the text line-by-line via indexOf/slice instead of text.split(),
+  // which would eagerly materialize an array of every line in the file —
+  // for a large OBJ that alone can be a large enough allocation to crash
+  // before this loop (and its safety caps) ever gets to run.
+  const len = text.length;
+  let pos = 0;
+  while (pos < len) {
+    let nl = text.indexOf('\n', pos);
+    const end = (nl === -1) ? len : nl;
+    let line = text.slice(pos, end);
+    pos = end + 1;
+    if (line.length && line.charCodeAt(line.length - 1) === 13) line = line.slice(0, -1); // trailing \r (CRLF)
+    line = line.trim();
     if (!line || line.charAt(0) === '#') continue;
+
     const parts = line.split(/\s+/);
     const tag = parts[0];
     if (tag === 'v') {
       vertices.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
+      if (maxVertLines && (vertices.length / 3) > maxVertLines) {
+        throw new MeshTooComplexError('OBJ has more than ' + maxVertLines.toLocaleString() + ' vertices.');
+      }
     } else if (tag === 'vn') {
       normalsIn.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
     } else if (tag === 'f') {
+      const faceVertCount = parts.length - 1;
+      if (faceVertCount > MAX_FACE_VERTS) {
+        throw new MeshTooComplexError('OBJ contains a face with ' + faceVertCount.toLocaleString() + ' vertices — that looks like corrupt data rather than a real face.');
+      }
       const faceVerts = [];
       for (let j = 1; j < parts.length; j++) {
         const seg = parts[j].split('/');
@@ -163,6 +218,10 @@ function parseOBJ(text) {
         pushVert(faceVerts[0].vi, faceVerts[0].ni);
         pushVert(faceVerts[k].vi, faceVerts[k].ni);
         pushVert(faceVerts[k+1].vi, faceVerts[k+1].ni);
+        triangleCount++;
+        if (maxTri && triangleCount > maxTri) {
+          throw new MeshTooComplexError('OBJ exceeds the ' + maxTri.toLocaleString() + ' triangle limit.');
+        }
       }
     }
   }
@@ -170,9 +229,12 @@ function parseOBJ(text) {
   if (positionsOut.length === 0) throw new Error('No face/vertex data found.');
   const positions = new Float32Array(positionsOut);
   centerInPlace(positions);
-  const normals = (normalsOut.length === positionsOut.length)
-    ? new Float32Array(normalsOut)
-    : computeFlatNormals(positions);
+  let normals = null;
+  if (!opts.skipNormals) {
+    normals = (normalsOut.length === positionsOut.length)
+      ? new Float32Array(normalsOut)
+      : computeFlatNormals(positions);
+  }
   return { positions: positions, normals: normals };
 }
 
@@ -264,11 +326,245 @@ function makeProgram(gl, vertSrc, fragSrc) {
   return p;
 }
 
+/* ================= Companion note helpers (shared) ================= */
+/* Standalone so both the interactive view and the vault-wide scanner can
+   use them without needing an open view. */
+
+function getCompanionNotePath(settings, file) {
+  const raw = (settings.notesFolder || '').trim().replace(/^\/+|\/+$/g, '');
+  const folder = raw || (file.parent ? file.parent.path : '');
+  return (folder ? folder + '/' : '') + file.name + '.md';
+}
+
+async function ensureFolder(app, path) {
+  if (!path) return;
+  const parts = path.split('/').filter(Boolean);
+  let cur = '';
+  for (const part of parts) {
+    cur = cur ? cur + '/' + part : part;
+    if (!app.vault.getAbstractFileByPath(cur)) {
+      try { await app.vault.createFolder(cur); } catch (e) { /* created concurrently — fine */ }
+    }
+  }
+}
+
+function buildNoteTemplate(file, geo) {
+  let verts = '""', faces = '""', dimX = '""', dimY = '""', dimZ = '""';
+  if (geo) {
+    const b = boundsOf(geo.positions);
+    verts = Math.round(geo.positions.length / 3);
+    faces = Math.round(verts / 3);
+    dimX = (b.max[0]-b.min[0]).toFixed(3);
+    dimY = (b.max[1]-b.min[1]).toFixed(3);
+    dimZ = (b.max[2]-b.min[2]).toFixed(3);
+  }
+  const sizeKb = (file.stat.size / 1024).toFixed(1);
+  const format = file.extension.toUpperCase();
+  const today = new Date().toISOString().slice(0, 10);
+  const linkPath = file.path;
+
+  // Computed fields come from the mesh geometry itself. The rest are
+  // blank/placeholder — fill in whatever's useful for your own cataloguing
+  // and Bases filters (kit, categories, status, scale, material, tags...).
+  return [
+    '---',
+    'model: "[[' + linkPath + ']]"',
+    'format: ' + format,
+    'vertex_count: ' + verts,
+    'face_count: ' + faces,
+    'dim_x: ' + dimX,
+    'dim_y: ' + dimY,
+    'dim_z: ' + dimZ,
+    'file_size_kb: ' + sizeKb,
+    'date_added: ' + today,
+    'kit: ""',
+    'categories: []',
+    'status: unbuilt',
+    'scale: ""',
+    'material: ""',
+    'source: ""',
+    'tags:',
+    '  - mesh' + (geo ? '' : '\n  - too-large-to-scan'),
+    'related_models: []',
+    'notes: ""',
+    '---',
+    '',
+    '# ' + file.basename,
+    '',
+    'Model: [[' + linkPath + ']]',
+    geo ? '' : '\n> This file was too large or too complex to parse automatically during the vault scan. Open it in the viewer to try again, or raise the size/triangle limits in Settings → Mesh Scope.',
+    ''
+  ].join('\n');
+}
+
+/* Creates a companion note for `file` if one doesn't already exist.
+   `geo` should already be parsed (positions only — normals not needed).
+   Pass geo=null for a stub note (e.g. a file too large to parse safely). */
+async function ensureCompanionNoteFor(app, settings, file, geo, opts) {
+  opts = opts || {};
+  const notePath = getCompanionNotePath(settings, file);
+  let noteFile = app.vault.getAbstractFileByPath(notePath);
+
+  if (!noteFile) {
+    const folder = notePath.substring(0, notePath.lastIndexOf('/'));
+    await ensureFolder(app, folder);
+    try {
+      const content = buildNoteTemplate(file, geo);
+      noteFile = await app.vault.create(notePath, content);
+      if (opts.notify) new Notice('Created note: ' + notePath);
+    } catch (e) {
+      if (opts.notify) new Notice('Could not create note: ' + e.message);
+      return null;
+    }
+  } else if (opts.notify) {
+    new Notice('Note already exists: ' + notePath);
+  }
+  return noteFile;
+}
+
+/* If the companion note for `file` exists and was created as a stub
+   (too large to parse during a vault scan), fill in real stats now that
+   we have full geometry — e.g. because the user opened it in the viewer,
+   which always does a full parse regardless of the scan's size limit. */
+async function upgradeStubNoteIfNeeded(app, settings, file, geo) {
+  const notePath = getCompanionNotePath(settings, file);
+  const noteFile = app.vault.getAbstractFileByPath(notePath);
+  if (!noteFile || !geo) return false;
+
+  const cache = app.metadataCache.getFileCache(noteFile);
+  const tags = cache && cache.frontmatter && cache.frontmatter.tags;
+  const isStub = Array.isArray(tags) ? tags.includes('too-large-to-scan') : tags === 'too-large-to-scan';
+  if (!isStub) return false;
+
+  const b = boundsOf(geo.positions);
+  const verts = Math.round(geo.positions.length / 3);
+  const faces = Math.round(verts / 3);
+  const dimX = Number((b.max[0]-b.min[0]).toFixed(3));
+  const dimY = Number((b.max[1]-b.min[1]).toFixed(3));
+  const dimZ = Number((b.max[2]-b.min[2]).toFixed(3));
+
+  await app.fileManager.processFrontMatter(noteFile, (fm) => {
+    fm.vertex_count = verts;
+    fm.face_count = faces;
+    fm.dim_x = dimX;
+    fm.dim_y = dimY;
+    fm.dim_z = dimZ;
+    if (Array.isArray(fm.tags)) {
+      fm.tags = fm.tags.filter((t) => t !== 'too-large-to-scan');
+    }
+  });
+  new Notice('Mesh Scope: filled in stats for ' + file.name);
+  return true;
+}
+
+/* Parses a mesh file from the vault without needing it open in a view.
+   Skips normal computation since only counts/dimensions are needed here. */
+async function parseMeshFileForMetadata(app, file, settings) {
+  const ext = file.extension.toLowerCase();
+  const opts = { skipNormals: true, maxTriangles: settings.maxTriangleCount };
+  if (ext === 'stl') {
+    const buf = await app.vault.readBinary(file);
+    return parseSTL(buf, opts);
+  } else {
+    const text = await app.vault.read(file);
+    return parseOBJ(text, opts);
+  }
+}
+
+/* Scans the whole vault for .stl/.obj files and creates a companion note
+   for any that don't already have one. Shows progress via a persistent
+   Notice, and a summary at the end. */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function scanVaultForMeshes(app, settings, extensions) {
+  extensions = extensions || ['stl', 'obj'];
+  const label = extensions.length === 1 ? '.' + extensions[0] : '.stl/.obj';
+  const files = app.vault.getFiles().filter((f) => extensions.includes(f.extension));
+  if (files.length === 0) {
+    new Notice('Mesh Scope: no ' + label + ' files found in this vault.');
+    return;
+  }
+
+  const progress = new Notice('Mesh Scope: scanning 0 / ' + files.length + ' (' + label + ')…', 0);
+  let created = 0, skipped = 0, failed = 0, tooLarge = 0;
+  const maxBytes = Math.max(1, settings.maxScanFileSizeMB || 200) * 1024 * 1024;
+
+  // A tight loop that reads+parses thousands of files back-to-back gives
+  // Obsidian's renderer (file-created events, metadata cache, GC) no room
+  // to keep up, and at scale that's what actually crashes the app rather
+  // than any single file being too big. Yielding briefly between files —
+  // and a longer breather every batch — keeps memory from piling up.
+  const BATCH_SIZE = 25;
+  const PER_FILE_YIELD_MS = 0;
+  const BATCH_PAUSE_MS = 120;
+
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      if (i % 3 === 0 || i === files.length - 1) {
+        progress.setMessage('Mesh Scope: scanning ' + (i + 1) + ' / ' + files.length + '…\n' + file.name);
+      }
+
+      const notePath = getCompanionNotePath(settings, file);
+      if (app.vault.getAbstractFileByPath(notePath)) {
+        skipped++;
+      } else if (file.stat.size > maxBytes) {
+        // Skip the full parse for unusually large files — a stub note is
+        // safer than risking a large single allocation mid-scan.
+        try {
+          const result = await ensureCompanionNoteFor(app, settings, file, null, {});
+          if (result) { created++; tooLarge++; } else failed++;
+        } catch (e) {
+          failed++;
+          console.error('Mesh Scope: failed to create stub note for', file.path, e);
+        }
+      } else {
+        try {
+          const geo = await parseMeshFileForMetadata(app, file, settings);
+          const result = await ensureCompanionNoteFor(app, settings, file, geo, {});
+          if (result) created++; else failed++;
+        } catch (e) {
+          if (e instanceof MeshTooComplexError) {
+            try {
+              const result = await ensureCompanionNoteFor(app, settings, file, null, {});
+              if (result) { created++; tooLarge++; } else failed++;
+            } catch (e2) {
+              failed++;
+              console.error('Mesh Scope: failed to create stub note for', file.path, e2);
+            }
+          } else {
+            failed++;
+            console.error('Mesh Scope: failed to process', file.path, e);
+          }
+        }
+      }
+
+      await sleep(PER_FILE_YIELD_MS);
+      if ((i + 1) % BATCH_SIZE === 0) {
+        await sleep(BATCH_PAUSE_MS);
+      }
+    }
+  } finally {
+    progress.hide();
+  }
+
+  new Notice(
+    'Mesh Scope ' + label + ' scan complete: ' + created + ' notes created' +
+    (tooLarge > 0 ? ' (' + tooLarge + ' as stubs — too large to parse)' : '') + ', ' +
+    skipped + ' already existed, ' + failed + ' failed.' +
+    (failed > 0 ? ' (see console for details)' : ''),
+    8000
+  );
+}
+
 /* ================= Mesh view ================= */
 
 class MeshView extends FileView {
-  constructor(leaf) {
+  constructor(leaf, plugin) {
     super(leaf);
+    this.plugin = plugin;
     this.gl = null;
     this.canvas = null;
     this.raf = null;
@@ -330,6 +626,14 @@ class MeshView extends FileView {
     const recenterBtn = toolbar.createEl('button', { text: 'Recenter', cls: 'mesh-scope-btn' });
     recenterBtn.addEventListener('click', () => { this.resetCamera(); this.render(); });
 
+    this.noteBtn = toolbar.createEl('button', { text: 'Note', cls: 'mesh-scope-btn' });
+    this.noteBtn.addEventListener('click', async () => {
+      if (!this.file) return;
+      if (!this.geo) { new Notice('Still parsing the mesh — try again in a moment.'); return; }
+      await this.ensureCompanionNote(this.file, { open: true, notify: true });
+      await this.refreshNoteButtonState();
+    });
+
     const stage = root.createDiv({ cls: 'mesh-scope-stage' });
     this.statsEl = stage.createDiv({ cls: 'mesh-scope-stats' });
     this.statsEl.style.display = 'none';
@@ -351,19 +655,37 @@ class MeshView extends FileView {
   }
 
   async loadMesh(file) {
+    const maxBytes = Math.max(1, this.plugin.settings.maxScanFileSizeMB || 200) * 1024 * 1024;
+    if (file.stat.size > maxBytes) {
+      this.showMessage(
+        file.name + ' is ' + (file.stat.size / (1024*1024)).toFixed(0) + ' MB, over the ' +
+        this.plugin.settings.maxScanFileSizeMB + ' MB limit for automatic parsing.\n' +
+        'Raise Settings → Mesh Scope → Max file size to auto-parse if your machine can handle it.'
+      );
+      return;
+    }
+
     this.showMessage('Parsing ' + file.name + ' …');
     let geo;
     try {
       const ext = file.extension.toLowerCase();
+      const opts = { maxTriangles: this.plugin.settings.maxTriangleCount };
       if (ext === 'stl') {
         const buf = await this.app.vault.readBinary(file);
-        geo = parseSTL(buf);
+        geo = parseSTL(buf, opts);
       } else {
         const text = await this.app.vault.read(file);
-        geo = parseOBJ(text);
+        geo = parseOBJ(text, opts);
       }
     } catch (e) {
-      this.showMessage('Failed to parse ' + file.name + ': ' + e.message);
+      if (e instanceof MeshTooComplexError) {
+        this.showMessage(
+          file.name + ' is too complex to preview safely (' + e.message + ').\n' +
+          'Raise the limit in Settings → Mesh Scope → Max triangle count if your machine can handle it.'
+        );
+      } else {
+        this.showMessage('Failed to parse ' + file.name + ': ' + e.message);
+      }
       return;
     }
     this.geo = geo;
@@ -373,6 +695,17 @@ class MeshView extends FileView {
     this.resetCamera();
     this.updateStats(file.name);
     this.render();
+
+    if (this.plugin.settings.autoCreateNote) {
+      const upgraded = await upgradeStubNoteIfNeeded(this.app, this.plugin.settings, file, geo).catch((e) => {
+        console.error('Mesh Scope: failed to upgrade stub note for', file.path, e);
+        return false;
+      });
+      if (!upgraded) {
+        await this.ensureCompanionNote(file, { open: false, notify: false });
+      }
+    }
+    await this.refreshNoteButtonState();
   }
 
   initGLIfNeeded() {
@@ -506,6 +839,30 @@ class MeshView extends FileView {
       row.createSpan({ text: String(v), cls: 'mesh-scope-stats-val' });
     }
     this.statsEl.style.display = this.state.statsOn ? 'block' : 'none';
+  }
+
+  /* ---------- Companion metadata note ---------- */
+
+  getCompanionNotePath(file) {
+    return getCompanionNotePath(this.plugin.settings, file);
+  }
+
+  async ensureCompanionNote(file, opts) {
+    opts = opts || {};
+    const noteFile = await ensureCompanionNoteFor(this.app, this.plugin.settings, file, this.geo, opts);
+    if (opts.open && noteFile) {
+      const leaf = this.app.workspace.getLeaf('split', 'vertical');
+      await leaf.openFile(noteFile);
+    }
+    return noteFile;
+  }
+
+  async refreshNoteButtonState() {
+    if (!this.noteBtn || !this.file) return;
+    const notePath = getCompanionNotePath(this.plugin.settings, this.file);
+    const exists = !!this.app.vault.getAbstractFileByPath(notePath);
+    this.noteBtn.toggleClass('is-active', exists);
+    this.noteBtn.setText(exists ? 'Note ✓' : 'Note +');
   }
 
   eyePosition() {
@@ -690,10 +1047,141 @@ class MeshView extends FileView {
 
 /* ================= Plugin entry ================= */
 
+/* ================= Settings tab ================= */
+
+class MeshScopeSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl('h2', { text: 'Mesh Scope' });
+
+    new Setting(containerEl)
+      .setName('Auto-create metadata note')
+      .setDesc('When you open an STL/OBJ that doesn\'t have a companion note yet, automatically create one with computed stats (vertex/face count, dimensions) plus blank fields for your own tags. Never overwrites an existing note.')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.autoCreateNote)
+        .onChange(async (value) => {
+          this.plugin.settings.autoCreateNote = value;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Notes folder')
+      .setDesc('Where companion notes are created. Leave blank to place each note next to its mesh file.')
+      .addText((text) => text
+        .setPlaceholder('e.g. Mesh Notes')
+        .setValue(this.plugin.settings.notesFolder)
+        .onChange(async (value) => {
+          this.plugin.settings.notesFolder = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Max file size to auto-parse (MB)')
+      .setDesc('Files larger than this never get fully read into memory for parsing — during a vault-wide scan they get a stub note instead (filename, size, format only), and opening one directly in the viewer shows a message rather than attempting it. This applies in both places because just reading a huge file into memory can itself be the problem, before any parsing even starts. Raise it if your machine can handle bigger files.')
+      .addText((text) => text
+        .setPlaceholder('200')
+        .setValue(String(this.plugin.settings.maxScanFileSizeMB))
+        .onChange(async (value) => {
+          const n = parseInt(value, 10);
+          this.plugin.settings.maxScanFileSizeMB = (Number.isFinite(n) && n > 0) ? n : DEFAULT_SETTINGS.maxScanFileSizeMB;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Max triangle count')
+      .setDesc('A hard safety cap enforced while parsing, in both the scan and the interactive viewer — a mesh over this triangle count is stubbed/rejected before the large final memory allocation happens, rather than risking a crash. Text-based OBJ files can encode a huge triangle count in a fairly small file, so this matters even for files under the size limit above. Raise it if your machine can handle bigger meshes; lower it if you\'re still seeing crashes.')
+      .addText((text) => text
+        .setPlaceholder('5000000')
+        .setValue(String(this.plugin.settings.maxTriangleCount))
+        .onChange(async (value) => {
+          const n = parseInt(value, 10);
+          this.plugin.settings.maxTriangleCount = (Number.isFinite(n) && n > 0) ? n : DEFAULT_SETTINGS.maxTriangleCount;
+          await this.plugin.saveSettings();
+        }));
+
+    const runScan = async (button, extensions) => {
+      if (this.plugin.scanInProgress) {
+        new Notice('Mesh Scope: a scan is already running.');
+        return;
+      }
+      this.plugin.scanInProgress = true;
+      button.setDisabled(true);
+      try {
+        await scanVaultForMeshes(this.app, this.plugin.settings, extensions);
+      } finally {
+        this.plugin.scanInProgress = false;
+        button.setDisabled(false);
+      }
+    };
+
+    new Setting(containerEl)
+      .setName('Scan vault — STL only')
+      .setDesc('Create companion notes for every .stl file that doesn\'t have one yet. Existing notes are never touched.')
+      .addButton((button) => button
+        .setButtonText('Scan .stl')
+        .setCta()
+        .onClick(() => runScan(button, ['stl'])));
+
+    new Setting(containerEl)
+      .setName('Scan vault — OBJ only')
+      .setDesc('Create companion notes for every .obj file that doesn\'t have one yet. Kept separate from STL scanning so one problem OBJ file can\'t block your STL library.')
+      .addButton((button) => button
+        .setButtonText('Scan .obj')
+        .onClick(() => runScan(button, ['obj'])));
+
+    new Setting(containerEl)
+      .setName('Scan vault — both')
+      .setDesc('Create companion notes for every .stl and .obj file that doesn\'t have one yet.')
+      .addButton((button) => button
+        .setButtonText('Scan both')
+        .onClick(() => runScan(button, ['stl', 'obj'])));
+  }
+}
+
+/* ================= Plugin entry ================= */
+
 module.exports = class MeshScopePlugin extends Plugin {
   async onload() {
-    this.registerView(VIEW_TYPE, (leaf) => new MeshView(leaf));
+    await this.loadSettings();
+    this.addSettingTab(new MeshScopeSettingTab(this.app, this));
+    this.registerView(VIEW_TYPE, (leaf) => new MeshView(leaf, this));
     this.registerExtensions(['stl', 'obj'], VIEW_TYPE);
+
+    const registerScanCommand = (id, name, extensions) => {
+      this.addCommand({
+        id: id,
+        name: name,
+        callback: async () => {
+          if (this.scanInProgress) {
+            new Notice('Mesh Scope: a scan is already running.');
+            return;
+          }
+          this.scanInProgress = true;
+          try {
+            await scanVaultForMeshes(this.app, this.settings, extensions);
+          } finally {
+            this.scanInProgress = false;
+          }
+        }
+      });
+    };
+
+    registerScanCommand('mesh-scope-scan-stl', 'Scan vault for STL files and create missing notes', ['stl']);
+    registerScanCommand('mesh-scope-scan-obj', 'Scan vault for OBJ files and create missing notes', ['obj']);
+    registerScanCommand('mesh-scope-scan-vault', 'Scan vault for STL/OBJ files and create missing notes', ['stl', 'obj']);
   }
   onunload() {}
+
+  async loadSettings() {
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+  }
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
 };
